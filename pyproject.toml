@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vamos-solver"
+dynamic = ["version"]
+description = "VAMOS: Variational Analytic Multi-gaussian Open quantum system Solver"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Leo Goutte" }, { name = "Vincenzo Savona" }]
+keywords = ["open quantum systems", "Lindblad", "Wigner function", "phase space", "variational", "cat qubits", "JAX"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Intended Audience :: Science/Research",
+]
+dependencies = ["jax>=0.4.30", "numpy>=1.25", "scipy>=1.10"]
+
+[project.optional-dependencies]
+figures = ["matplotlib>=3.7"]
+test = ["pytest>=7"]
+
+[tool.hatch.version]
+path = "src/vamos/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vamos"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/vamos", "tests", "examples", "figures/*.py", "README.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+filterwarnings = ["ignore::numpy.exceptions.ComplexWarning"]  # JAX casting complex cotangents to real: harmless
