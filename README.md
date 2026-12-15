@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org)
 
-**V**ariational **A**nalytic **M**ulti-gaussian **O**pen quantum system **S**olver
+**V**ariational **A**nalytical **M**ulti-gaussian **O**pen quantum system **S**olver
 
 Fully analytical and adaptive variational dynamics of open quantum systems in phase space built from a multi-Gaussian ansatz.
 Code companion to the preprint: 
