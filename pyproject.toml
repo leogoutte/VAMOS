@@ -9,7 +9,7 @@ description = "VAMOS: Variational Analytic Multi-gaussian Open quantum system So
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Leo Goutte" }, { name = "Vincenzo Savona" }]
 keywords = ["open quantum systems", "Lindblad", "Wigner function", "phase space", "variational", "cat qubits", "JAX"]
 classifiers = [
@@ -17,7 +17,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Physics",
     "Intended Audience :: Science/Research",
 ]
-dependencies = ["jax>=0.4.30", "numpy>=1.25", "scipy>=1.10"]
+dependencies = ["jax>=0.9", "numpy>=1.25", "scipy>=1.10"]
 
 [project.urls]
 Repository = "https://github.com/leogoutte/VAMOS"

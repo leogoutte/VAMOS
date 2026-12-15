@@ -2,12 +2,12 @@
 
 [![tests](https://github.com/leogoutte/VAMOS/actions/workflows/tests.yml/badge.svg)](https://github.com/leogoutte/VAMOS/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org)
 
 **V**ariational **A**nalytic **M**ulti-gaussian **O**pen quantum system **S**olver
 
 Fully analytical and adaptive variational dynamics of open quantum systems in phase space built from a multi-Gaussian ansatz.
-Companion to the article: 
+Code companion to the preprint: 
 
 > *L. Goutte and V. Savona, Analytical and adaptive variational dynamics of open quantum systems in phase space. (2026)*
 
@@ -58,7 +58,5 @@ and continues with one:
 result = vamos(H, vacuum(), tlist, c_ops, e_ops={"a": a, "n": a.dag() * a}, n_gaussians=4, adaptive=True)
 print(result.log[:, 1])                                  # N_G(t): 4, then 1
 ```
-
-[`examples/quickstart.py`](examples/quickstart.py) runs both cases; add `--adaptive` for the second.
 
 For questions, comments, or otherwise, write to [leo.goutte@epfl.ch](mailto:leo.goutte@epfl.ch).

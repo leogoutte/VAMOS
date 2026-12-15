@@ -6,4 +6,3 @@ build/
 dist/
 .DS_Store
 figures/data/
-figures/output/
