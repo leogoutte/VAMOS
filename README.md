@@ -1,9 +1,15 @@
 # VAMOS
 
+[![tests](https://github.com/leogoutte/VAMOS/actions/workflows/tests.yml/badge.svg)](https://github.com/leogoutte/VAMOS/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org)
+
 **V**ariational **A**nalytic **M**ulti-gaussian **O**pen quantum system **S**olver
 
 Fully analytical and adaptive variational dynamics of open quantum systems in phase space built from a multi-Gaussian ansatz.
-Companion to the article: CITATION HERE.
+Companion to the article: 
+
+> *L. Goutte and V. Savona, Analytical and adaptive variational dynamics of open quantum systems in phase space. (2026)*
 
 ## Installation
 
@@ -11,8 +17,8 @@ Companion to the article: CITATION HERE.
 pip install git+https://github.com/leogoutte/VAMOS.git
 ```
 
-To work on the code, clone the repository and run `pip install -e .` in it. For a GPU, install the matching JAX build first, for
-example `pip install -U "jax[cuda12]"`. Importing `vamos` switches JAX to 64-bit floats.
+To work on the code, clone the repository and run `pip install -e .` in it. To run on a GPU, install the
+[JAX build](https://docs.jax.dev/en/latest/installation.html) that matches it. Importing `vamos` switches JAX to 64-bit floats.
 
 ## Quickstart
 
