@@ -56,7 +56,7 @@ and continues with one:
 
 ```python
 result = vamos(H, vacuum(), tlist, c_ops, e_ops={"a": a, "n": a.dag() * a}, n_gaussians=4, adaptive=True)
-print(result.log[:, 1])                                  # N_G(t): 4, then 1
+print(result.log[:, 1])                                  # N_G(t): 4, then 3, 2 and 1
 ```
 
 For questions, comments, or otherwise, write to [leo.goutte@epfl.ch](mailto:leo.goutte@epfl.ch).

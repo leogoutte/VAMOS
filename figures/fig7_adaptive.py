@@ -1,7 +1,9 @@
 """Fig. 7: adaptive N_G for the stabilization of the single-mode and the two-mode cat from the vacuum (nbar = 2; two-mode: g2 = 1,
-kappa_b = 4 (kappa_b/g2 = 4), K_b = 1, chi = 0.5; kappa_a = kappa_phi = 0.01), with the tolerance chi = max(0.1 ||L W||, 0.02 ||W||).
-(a) N_G(t) and the intermode correlation -C(t) (right axis); (b) r/||W|| and chi/||W||; (c) absolute error of <a^dag a> (dashed)
-and of the memory parity (solid); (d) fixed-N_G runs: relative errors and time-averaged r/||W|| versus N_G.
+kappa_b = 4 (kappa_b/g2 = 4), K_b = 1, chi = 0.5; kappa_a = kappa_phi = 0.01), with the residual-driven basis of
+vamos.adaptive.DEFAULTS: Gaussians are added while r > eps_max = max(tol ||L W||, abs_tol ||W||) and one is removed per update
+while r < eps_min ||W||. (a) N_G(t) and the intermode correlation -C(t) (right axis); (b) r/||W|| with eps_max/||W|| (dotted) and
+eps_min (dashed); (c) absolute error of <a^dag a> (dashed) and of the memory parity (solid); (d) fixed-N_G runs: relative errors
+and time-averaged r/||W|| versus N_G.
 
   python figures/fig7_adaptive.py           # refit with 2000 iterations, fixed N_G = 4, 8, 16, 32
   python figures/fig7_adaptive.py --quick   # refit with 200 iterations, fixed N_G = 4, 8, 16 (~15 min on a laptop CPU)
@@ -12,6 +14,7 @@ from common import BLUE, GREEN, RED, Cache, label, ng_axis, parser, rel_error, s
 from fig4_two_mode_cat import correlation, operators
 
 from vamos import exact, models, num, vacuum, vamos
+from vamos.adaptive import DEFAULTS
 from vamos.observables import parity
 
 NBAR, T = 2.0, np.linspace(0, 20, 201)
@@ -34,7 +37,7 @@ def runs(cache, quick):
 
         out[key] = dict(
             exact=cache(f"adaptive_{key}_exact", lambda: exact.mesolve(H, vacuum(M), T, c_ops, exact_ops, dims=dims)[0]),
-            adaptive=cache(f"adaptive_{key}_refit{it}", lambda: run(2, adaptive=dict(refit_iters=it))),
+            adaptive=cache(f"adaptive_{key}_residual_refit{it}", lambda: run(2, adaptive=dict(refit_iters=it))),
             fixed={ng: cache(f"adaptive_{key}_ng{ng}", lambda ng=ng: run(ng)) for ng in ((4, 8, 16) if quick else (4, 8, 16, 32))})
     return out
 
@@ -51,7 +54,8 @@ def main():
             t, ng, res, LW, W = r.log[:, :5].T
             axs[0].step(t, ng, where="post", color=c, label=lab)
             axs[1].semilogy(t, res / W, color=c)
-            axs[1].semilogy(t, np.maximum(0.1 * LW, 0.02 * W) / W, ":", color=c)
+            axs[1].semilogy(t, np.maximum(DEFAULTS["tol"] * LW, DEFAULTS["abs_tol"] * W) / W, ":", color=c)
+            axs[1].axhline(DEFAULTS["eps_min"], color="grey", ls="--")
             if ref is not None:
                 axs[2].semilogy(T, np.abs(r.expect["na"] - ref["na"]), "--", color=c)
                 axs[2].semilogy(T, np.abs(r.expect["P"] - ref["P"]), color=c)
@@ -69,7 +73,8 @@ def main():
                     axs[3].loglog(x, [rel_error(f(fixed[g].expect), f(ref)) for g in x], marker=mk, ls=ls, color=c)
         axs[3].loglog(x, [np.nanmean(fixed[g].residual / fixed[g].norm) for g in x], marker="s", ls=":", color=c)
     line = lambda lab, **kw: plt.Line2D([], [], label=lab, **kw)  # noqa: E731
-    fig.legend(handles=[line("single-mode", color=RED), line("two-mode", color=BLUE), line(r"$\chi/\|W\|$", color="k", ls=":"),
+    fig.legend(handles=[line("single-mode", color=RED), line("two-mode", color=BLUE), line(r"$\epsilon_\max/\|W\|$", color="k", ls=":"),
+                        line(r"$\epsilon_\min/\|W\|$", color="grey", ls="--"),
                         line(r"$-C$, exact", color=GREEN, ls="--"), line(r"$-C$, VMG", color=GREEN)], loc="outside right upper")
     fig.legend(handles=[line(lab, color="k", marker=mk, ls=ls) for mk, ls, lab in
                         (("o", "--", r"$X = \langle a^\dagger a\rangle$"), ("^", "-", r"$X = \langle\hat\Pi_a\rangle$"),

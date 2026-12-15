@@ -1,7 +1,13 @@
-"""Adaptive number of Gaussians (Sec. VI). After every segment: remove groups that the others absorb to within drop_tol ||W||
-(least-squares refit of their weights, trace kept, else of all their parameters), then add zero-weight groups while the McLachlan
-residual r exceeds tol ||L W|| and abs_tol ||W||. A zero-weight group leaves W unchanged, so candidates (weight-sampled parents
-shifted by a few standard deviations) are ranked by the part 2 V.x - x.T.x of ||L W||^2 they capture.
+"""Adaptive number of Gaussians (Sec. VI), driven by the McLachlan residual r. After every segment, with
+eps_max = max(tol ||L W||, abs_tol ||W||):
+- r < eps_min ||W||: remove one group, the one whose reduced state has the smallest residual r', among those that the others
+  absorb to within drop_tol ||W|| (refit of their weights, trace kept, else of all their parameters), and only if r' <= eps_max;
+- r > eps_max: append the zero-weight group that lowers the residual most (at most max_add per segment);
+- otherwise keep N_G (eps_min < abs_tol leaves this band).
+A zero-weight group changes neither W nor the other tangents, so the drop of r^2 it brings is a closed-form Schur complement in
+its centre and covariance (_make_schur): candidates, weight-sampled parents shifted by a few standard deviations, are ranked by
+it and the best are refined by L-BFGS on its exact gradient. A removal also needs the jump bound: r' measures the rate at which
+error enters, not the jump ||W' - W||, and it vanishes on any stationary state. The jumps are logged and added to Result.error.
 
     vamos(H, psi0, tlist, c_ops, n_gaussians=2, adaptive=True)                     # the settings of the article (DEFAULTS)
     vamos(H, psi0, tlist, c_ops, n_gaussians=2, adaptive=dict(max_gaussians=32))   # some of them changed
@@ -16,26 +22,28 @@ from scipy.optimize import minimize
 
 from . import analytic
 from .ansatz import Ansatz
+from .hermite import HermiteProgram
 from .integrate import dopri5, make_residual, make_rhs
 from .states import initial_parameters
 
 DEFAULTS = dict(
-    tol=0.1,             # add Gaussians while r > tol ||L W|| ...
-    abs_tol=0.02,        # ... and r > abs_tol ||W||
-    drop_tol=0.01,       # remove a group if the others absorb it to within drop_tol ||W|| (0: never)
+    tol=0.05,            # add Gaussians while r > eps_max = max(tol ||L W||, abs_tol ||W||) ...
+    abs_tol=0.01,        # ... (abs_tol is a rate, in the time units of H)
+    eps_min=0.005,       # remove one group per segment while r < eps_min ||W|| (0: never; else below abs_tol) ...
+    drop_tol=0.01,       # ... one that the others absorb to within drop_tol ||W||
     max_gaussians=64,    # upper limit of N_G
     segment=2,           # output intervals between basis updates
     max_add=2,           # groups added per update
     min_age=1.0,         # groups younger than this (time units) are not removed
-    compress_every=5,    # try removing groups every compress_every updates
-    candidates=64,       # zero-weight candidates ranked per added group
+    candidates=256,      # zero-weight candidates ranked per added group
+    refine=4,            # the best candidates refined by L-BFGS
     shift=1.5,           # candidate offset from its parent, in standard deviations
     refit_iters=2000,    # L-BFGS iterations of the refit after a removal
 )
 
 
 class Family:
-    """Compiled (ansatz, rhs, residual, captured norm, solver, group Gram matrix) for every number of groups G (kept for G +- 1)."""
+    """Compiled (ansatz, residual, solver, group Gram matrix, (T, V), velocity) for every number of groups G (kept for G +- 1)."""
 
     def __init__(self, base, gen, opts):
         self.base, self.gen, self.opts, self.cache, self.n_g = base, gen, opts, {}, base.n_g
@@ -48,10 +56,8 @@ class Family:
             ans = self.base.resized(G)
             tv = analytic.make_tv(ans, gen.lists)
             rhs = make_rhs(tv, gen.coefficients, o.lam, o.regularization)
-            res = make_residual(ans, gen, tv, rhs)
-            gain = jax.jit(lambda t, e: (lambda T, V, x: 2 * V @ x - x @ T @ x)(*tv(e, gen.coefficients(t)), rhs(t, e)))
-            solver = dopri5(rhs, o.rtol, o.atol, o.max_steps)
-            self.cache[G] = ans, res, gain, solver, _make_gram(ans)
+            self.cache[G] = (ans, make_residual(ans, gen, tv, rhs), dopri5(rhs, o.rtol, o.atol, o.max_steps), _make_gram(ans),
+                             tv, rhs)
         return self.cache[G]
 
 
@@ -83,12 +89,6 @@ def _overlap_sum(a1, a2):
     return S
 
 
-def norm_w(fam, eta):
-    """||W|| from the group Gram matrix (units of the residual)."""
-    P, Q, c = (np.asarray(v) for v in fam[len(eta) // fam.n_g][4](jnp.asarray(eta)))
-    return np.sqrt(max(0.5 * np.real(c @ P @ c + c @ Q @ np.conj(c)), 0.0))
-
-
 def refit(fam, eta, guess, iters):
     """Minimize ||W(eta') - W(eta)||^2 / ||W(eta)||^2 over all parameters of the basis with one group less, from `guess`."""
     G = len(eta) // fam.n_g
@@ -105,47 +105,51 @@ def refit(fam, eta, guess, iters):
     return sol.x, float(sol.fun)
 
 
-def compress(fam, eta, drop_tol, movable, max_drop=4, iters=200):
-    """Remove up to max_drop of the `movable` groups, each only if the others absorb it to within drop_tol ||W||. Returns the
-    parameters and the boolean mask of the groups kept."""
-    kept = np.ones(len(movable), bool)
-    while (~kept).sum() < max_drop:
-        G = len(eta) // fam.n_g
-        if G < 2:
-            break
-        ans, gram = fam[G][0], fam[G][4]
-        P, Q, c = (np.asarray(v) for v in gram(jnp.asarray(eta)))
-        alphas = [1.0, 1j][:ans.nw]
-        nb = len(alphas)
-        Gm = np.block([[0.5 * np.real(a * b * P + a * np.conj(b) * Q) for b in alphas] for a in alphas])
-        x = np.concatenate([c.real, c.imag][:nb])
-        e = np.concatenate([np.full(G, ans.chi.sum()), np.zeros(G)][:nb * G])
-        W2 = x @ Gm @ x
-        best, err, fit = None, np.inf, None
-        for k in np.flatnonzero(movable[kept]):  # project W on the span of the other groups (robust to exact duplicates)
-            rest = np.setdiff1d(np.arange(nb * G), [k + j * G for j in range(nb)])
-            Gr = np.linalg.pinv(Gm[np.ix_(rest, rest)], rcond=1e-12, hermitian=True)
-            b = Gm[rest] @ x
-            xr = Gr @ b
-            if ans.chi.sum() != 0:  # keep the trace
-                v = Gr @ e[rest]
-                xr = xr + v * (e @ x - e[rest] @ xr) / (e[rest] @ v)
-            e2 = W2 - 2 * b @ xr + xr @ Gm[np.ix_(rest, rest)] @ xr
-            if e2 < err:
-                best, err, fit = k, e2, xr
-        if best is None:
-            break
-        tab = np.array(eta).reshape(G, ans.n_g)
-        tab = tab[np.setdiff1d(np.arange(G), [best])]
-        tab[:, :nb] = fit.reshape(nb, G - 1).T
-        if err > drop_tol ** 2 * W2:  # reweighting is not enough: refit all parameters of the remaining groups
-            new, val = refit(fam, eta, tab.ravel(), iters)
-            if val > drop_tol ** 2:
+def _absorb(fam, eta, movable):
+    """Removal candidates (err, k, eta') for each `movable` group k, sorted by err = ||W' - W||^2 / ||W||^2: W projected on the
+    span of the other groups (least-squares refit of their weights, trace kept; robust to exact duplicates)."""
+    G = len(eta) // fam.n_g
+    ans, gram = fam[G][0], fam[G][3]
+    P, Q, c = (np.asarray(v) for v in gram(jnp.asarray(eta)))
+    alphas = [1.0, 1j][:ans.nw]
+    nb = len(alphas)
+    Gm = np.block([[0.5 * np.real(a * b * P + a * np.conj(b) * Q) for b in alphas] for a in alphas])
+    x = np.concatenate([c.real, c.imag][:nb])
+    e = np.concatenate([np.full(G, ans.chi.sum()), np.zeros(G)])[:nb * G]
+    W2 = x @ Gm @ x
+    cands = []
+    for k in np.flatnonzero(movable):
+        rest = np.setdiff1d(np.arange(nb * G), [k + j * G for j in range(nb)])
+        Gr = np.linalg.pinv(Gm[np.ix_(rest, rest)], rcond=1e-12, hermitian=True)
+        b = Gm[rest] @ x
+        xr = Gr @ b
+        if ans.chi.sum() != 0:  # keep the trace: shift along G_rest^+ e
+            v = Gr @ e[rest]
+            xr = xr + v * (e @ x - e[rest] @ xr) / (e[rest] @ v)
+        tab = np.array(eta).reshape(G, ans.n_g)[np.setdiff1d(np.arange(G), [k])]
+        tab[:, :nb] = xr.reshape(nb, G - 1).T
+        cands.append(((W2 - 2 * b @ xr + xr @ Gm[np.ix_(rest, rest)] @ xr) / W2, k, tab.ravel()))
+    return sorted(cands, key=lambda cand: cand[0])
+
+
+def remove(fam, t, eta, drop_tol, movable, accept, iters, max_refits=1):
+    """Of the `movable` groups that the others absorb to within drop_tol ||W|| (weight refit, else, while none is found, up to
+    max_refits refits of all parameters in order of the weight-refit distance), remove the one whose reduced state has the
+    smallest residual r' at time t, provided accept(r', ||W'||, ||L W'||). Returns (r', ||W'||, ||L W'||, k, eta',
+    ||W' - W|| / ||W||) or None."""
+    G, best, refits = len(eta) // fam.n_g, None, 0
+    for err, k, tab in _absorb(fam, eta, movable):
+        if not err <= drop_tol ** 2:
+            if best is not None or refits == max_refits:
                 break
-            tab = new.reshape(G - 1, ans.n_g)
-        eta = tab.ravel()
-        kept[np.flatnonzero(kept)[best]] = False
-    return eta, kept
+            tab, err = refit(fam, eta, tab, iters)
+            refits += 1
+            if not err <= drop_tol ** 2:
+                break
+        r, w, lw = (float(v) for v in fam[G - 1][1](t, jnp.asarray(tab)))
+        if accept(r, w, lw) and (best is None or r < best[0]):
+            best = (r, w, lw, k, tab, np.sqrt(max(err, 0.0)))
+    return best
 
 
 def _regauge(fam, eta):
@@ -158,8 +162,64 @@ def _regauge(fam, eta):
     return ans, e
 
 
-def spawn(fam, t, eta, rng, k=64, shift=1.5):
-    """Best of k zero-weight candidates; returns the enlarged parameters with r and ||L W|| at time t."""
+def _make_schur(fam, G):
+    """(state(t, eta), gains(rows, state), value_and_grad(row, state)): the drop u.S^-1.u of r^2 when the group `row` (one group's
+    parameters) is appended at zero weight to the state eta of G groups. Such a group leaves W and the other tangents unchanged
+    and adds only its weight directions g_p (Re F~ - mean_h Re F_h, and Re iF~ with complex weights), so the regularized
+    least-squares problem for the velocity gains one bordered block. With b_jp = <d_j W, g_p>, x the old velocity and H its
+    regularized normal matrix, u = <g, L W> - b.x is the overlap of g with the old residual L W - W_dot and S = <g, g> - b.H^-1.b
+    its norm outside the old tangent space. The candidate meets the K old components once, O(K) pairs instead of the O(K^2) of
+    T at G + 1, and the gain is differentiable in its centre and covariance."""
+    ans, one, o = fam[G][0], fam.base.resized(1), fam.opts
+    tv, rhs = fam[G][4:6]
+    prog = HermiteProgram(fam.gen.lists, 2 * ans.d, derivs=False)
+
+    def kernel(z, A, w, B, wts):  # <N(z, A), L N(w, B)>
+        P, u, K = analytic._overlap(z, A, w, B)
+        return K * prog.contract(prog.values(*analytic._sources(A, B, w, P, u)), wts)
+    overlap, gen_grid = _pair_grid(), jax.vmap(jax.vmap(kernel, (None, None, 0, 0, None)), (0, 0, None, None, None))
+
+    def ip(C1, C2, wts=None):  # <Re f1, Re f2>, or <Re f1, L Re f2> with the generator weights wts; f = sum_k c_k N(z_k, A_k)
+        (c1, z1, A1), (c2, z2, A2) = C1, C2
+        grid = overlap if wts is None else lambda *a: gen_grid(*a, wts)
+        return 0.5 * jnp.real(c1 @ grid(z1, A1, z2, A2) @ c2 + c1 @ grid(z1, A1, z2.conj(), A2) @ c2.conj())
+
+    def tangent(eta, C):  # b_j = <d_j W, Re f>
+        return jax.grad(lambda e: ip(ans.components(e), C))(eta)
+
+    def regularize(H):  # the normal matrix of make_rhs: T + lam I (Tikhonov) or T + lam (diag T + lam) (Jacobi)
+        return H + o.lam * (jnp.diag(jnp.diag(H) + o.lam) if o.regularization == "jacobi" else jnp.eye(len(H)))
+
+    @jax.jit
+    def state(t, eta):
+        coef = fam.gen.coefficients(t)
+        T, _ = tv(eta, coef)
+        W, wts = ans.components(eta), prog.weights(jnp.asarray(coef, float))
+        fixed = [] if ans.odd else [(jnp.tile(jnp.asarray(ans.chi, complex), G) / G, *W[1:])]  # mean_h F_h
+        return dict(eta=eta, W=W, wts=wts, x=rhs(t, eta), C=jnp.linalg.cholesky(regularize(T)), fixed=fixed,
+                    v=[ip(f, W, wts) for f in fixed], b=[tangent(eta, f) for f in fixed], s=[ip(f, f) for f in fixed])
+
+    def gain(row, st):
+        _, zt, At = one.components(row)
+        chi = jnp.asarray(ans.chi, complex)
+        new = [(a * chi, zt, At) for a in (1.0, 1j)[:ans.nw]]  # Re F~, Re iF~
+        f = st["fixed"] + new
+        v = jnp.stack(st["v"] + [ip(g, st["W"], st["wts"]) for g in new])
+        B = jnp.stack(st["b"] + [tangent(st["eta"], g) for g in new], 1)
+        s = jnp.array([[st["s"][0] if i == j == 0 and st["fixed"] else ip(a, b) for j, b in enumerate(f)] for i, a in enumerate(f)])
+        P = np.eye(len(f))[len(f) - ans.nw:]
+        if st["fixed"]:
+            P[0, 0] = -1.0  # g_1 = Re F~ - mean_h Re F_h
+        v, B, s = P @ v, B @ P.T, regularize(P @ s @ P.T)
+        u = v - B.T @ st["x"]
+        S = s - B.T @ jax.scipy.linalg.cho_solve((st["C"], True), B)
+        return u @ jnp.linalg.solve(S, u)
+    return state, jax.jit(jax.vmap(gain, (0, None))), jax.jit(jax.value_and_grad(gain))
+
+
+def spawn(fam, t, eta, rng, k=256, shift=1.5, refine=4, iters=50):
+    """Best of k zero-weight candidates, ranked by the closed-form gain of _make_schur, the best `refine` of them first improved
+    by L-BFGS over their centre and covariance. Returns the enlarged parameters with r and ||L W|| at time t."""
     ans, e = _regauge(fam, eta)
     G, o, d = ans.G, ans.nw, ans.d
     c, _, A = (np.asarray(x) for x in ans.components(jnp.asarray(e.ravel())))
@@ -168,9 +228,22 @@ def spawn(fam, t, eta, rng, k=64, shift=1.5):
     new = e[par].copy()
     new[:, :o] = 0.0
     new[:, o:o + d] += shift * np.einsum("kij,kj->ki", np.linalg.cholesky(A[par]), rng.normal(size=(k, d)))
-    cands = np.concatenate([np.broadcast_to(e, (k, G, ans.n_g)), new[:, None]], 1).reshape(k, -1)
-    gain = np.array([float(fam[G + 1][2](t, jnp.asarray(x))) for x in cands])
-    best = cands[int(np.nanargmax(gain))]
+    key = ("schur", G)
+    if key not in fam.cache:
+        fam.cache[key] = _make_schur(fam, G)
+    state, gains, value_grad = fam.cache[key]
+    st = state(t, jnp.asarray(e.ravel()))
+    with warnings.catch_warnings():  # as in refit
+        warnings.simplefilter("ignore", np.exceptions.ComplexWarning)
+        gain = np.array(gains(jnp.asarray(new), st))
+        for i in np.argsort(np.where(np.isfinite(gain), -gain, np.inf))[:refine]:
+            def fun(p, i=i):
+                g, dg = value_grad(jnp.asarray(np.r_[new[i, :o], p]), st)
+                return -float(g), -np.asarray(dg)[o:]
+            sol = minimize(fun, new[i, o:], jac=True, method="L-BFGS-B", options=dict(maxiter=iters))
+            if np.isfinite(sol.fun) and -sol.fun > gain[i]:
+                new[i, o:], gain[i] = sol.x, -sol.fun
+    best = np.concatenate([e, new[int(np.nanargmax(gain))][None]]).ravel()
     r, _, lw = fam[G + 1][1](t, jnp.asarray(best))
     return best, float(r), float(lw)
 
@@ -182,6 +255,9 @@ def vamos_adaptive(gen, branch, S, tlist, e_ops, n_gaussians, opts, settings):
     if unknown:
         raise TypeError(f"unknown adaptive settings {sorted(unknown)}: see vamos.adaptive.DEFAULTS")
     cfg = DEFAULTS | dict(settings)
+    if cfg["eps_min"] and not cfg["eps_min"] < cfg["abs_tol"]:
+        raise ValueError("eps_min must lie below abs_tol, or removals would trigger insertions")
+    eps_max = lambda w, lw: max(cfg["tol"] * lw, cfg["abs_tol"] * w)  # noqa: E731
     chi, groups = branch
     g = 1 if S is None else 2
     base = Ansatz(gen.M, max(1, n_gaussians // g), opts.covariance, S, chi < 0, opts.complex_weights)
@@ -195,7 +271,7 @@ def vamos_adaptive(gen, branch, S, tlist, e_ops, n_gaussians, opts, settings):
     traj, rw, log = [(fam[G][0], y)], [fam[G][1](tlist[0], jnp.asarray(y))], []
     k = 0
     while k < n:
-        ans, res, _, solver, _ = fam[G]
+        ans, res, solver = fam[G][:3]
         ts = tlist[k:min(k + seg, n) + 1]
         out, s, st, _ = solver(jnp.asarray(y), jnp.asarray(ts), 0.0)
         out, steps = np.asarray(out), steps + int(s)
@@ -205,17 +281,19 @@ def vamos_adaptive(gen, branch, S, tlist, e_ops, n_gaussians, opts, settings):
         traj += [(ans, x) for x in out[1:]]
         rw += [res(t, jnp.asarray(x)) for t, x in zip(ts[1:], out[1:])]
         y, age, k = out[-1], age + ts[-1] - ts[0], k + len(ts) - 1
-        n_drop = 0
-        if cfg["drop_tol"] and G > 1 and (k // seg) % cfg["compress_every"] == 0:
-            y, kept = compress(fam, y, cfg["drop_tol"], age > cfg["min_age"], iters=cfg["refit_iters"])
-            age, n_drop, G = age[kept], int((~kept).sum()), int(kept.sum())
-        r, _, lw = (float(v) for v in fam[G][1](tlist[k], jnp.asarray(y)))
-        w = norm_w(fam, y)
+        r, w, lw = (float(v) for v in rw[-1])
+        n_drop, jump = 0, 0.0
+        if cfg["eps_min"] and G > 1 and r < cfg["eps_min"] * w:
+            out = remove(fam, tlist[k], y, cfg["drop_tol"], age > cfg["min_age"], lambda r, w, lw: r <= eps_max(w, lw),
+                         cfg["refit_iters"])
+            if out is not None:
+                r, w, lw, kk, y, jump = out
+                age, n_drop, G = np.delete(age, kk), 1, G - 1
         n_add = 0
-        while n_add < cfg["max_add"] and r > cfg["tol"] * lw and r > cfg["abs_tol"] * w and g * G < cfg["max_gaussians"]:
-            y, r, lw = spawn(fam, tlist[k], y, rng, cfg["candidates"], cfg["shift"])
+        while n_add < cfg["max_add"] and r > eps_max(w, lw) and g * G < cfg["max_gaussians"]:
+            y, r, lw = spawn(fam, tlist[k], y, rng, cfg["candidates"], cfg["shift"], cfg["refine"])
             G, age, n_add = G + 1, np.append(age, 0.0), n_add + 1
-        log.append((tlist[k], g * G, r, lw, w, n_add, n_drop))
+        log.append((tlist[k], g * G, r, lw, w, n_add, n_drop, jump))
         if opts.progress:
             print(f"  t = {tlist[k]:g}  N_G = {g * G} (+{n_add} -{n_drop})  r/|LW| = {r / lw:.3f}  r/|W| = {r / w:.3f}  "
                   f"steps = {steps}  wall = {time.perf_counter() - t0:.0f} s", flush=True)
@@ -225,6 +303,6 @@ def vamos_adaptive(gen, branch, S, tlist, e_ops, n_gaussians, opts, settings):
     result = Result(tlist, [dict(segments=traj, sector="odd" if chi < 0 else "even")],
                     stats=dict(wall=time.perf_counter() - t0, compile=0.0, steps=steps, status=status),
                     residual=rw[:, 0], norm=rw[:, 1],
-                    log=np.array(log, float).reshape(-1, 7))
+                    log=np.array(log, float).reshape(-1, 8))
     result.expect = evaluate(e_ops, tlist, result.states)
     return result

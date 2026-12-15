@@ -6,7 +6,7 @@ from conftest import random_params
 from scipy.integrate import solve_ivp
 
 import vamos
-from vamos import analytic, exact
+from vamos import adaptive, analytic, exact
 from vamos.ansatz import Ansatz
 from vamos.integrate import dopri5, make_rhs
 from vamos.phasespace import lindblad
@@ -56,6 +56,27 @@ def test_adaptive_basis_drops_unneeded_gaussians():
     a = vamos.destroy(0)
     res = vamos.vamos(H, vamos.vacuum(), t, c_ops, e_ops=[a], n_gaussians=4, adaptive=True)
     assert res.log[0, 1] == 4 and res.log[-1, 1] == 1 and np.max(abs(res.expect[0] - alpha(t))) < 1e-2
+
+
+@pytest.mark.parametrize("model,sym,cov,odd,complex_weights", [("kerr", [-1, -1], "squeeze", False, False),
+                                                               ("cat2", [-1, -1, 1, 1], "full", True, True)])
+def test_insertion_gain_is_the_residual_drop(model, sym, cov, odd, complex_weights, request):
+    """The closed-form gain of a zero-weight group equals the drop of r^2 when it is appended (negligible regularization), and
+    refining the best candidates lowers the residual further."""
+    gen = lindblad(*request.getfixturevalue(model))
+    fam = adaptive.Family(Ansatz(gen.M, 2, cov, sym, odd, complex_weights), gen, vamos.Options(lam=1e-13, regularization="tikhonov"))
+    e = adaptive._regauge(fam, np.asarray(random_params(fam[2][0])))[1]
+    rows = np.array(random_params(fam[3][0], seed=1)).reshape(3, -1)
+    rows[:, :fam.base.nw] = 0.0
+    r = lambda eta: float(fam[len(eta) // fam.n_g][1](0.0, jnp.asarray(eta))[0])  # noqa: E731
+    drop = [r(e.ravel()) ** 2 - r(np.concatenate([e, x[None]]).ravel()) ** 2 for x in rows]
+    state, gains, _ = adaptive._make_schur(fam, 2)
+    assert np.asarray(gains(jnp.asarray(rows), state(0.0, jnp.asarray(e.ravel())))) == pytest.approx(drop, rel=1e-5)
+    r0 = r(e.ravel())
+    for refine in (0, 2):
+        new, r1, _ = adaptive.spawn(fam, 0.0, e.ravel(), np.random.default_rng(0), k=8, refine=refine)
+        assert len(new) == 3 * fam.n_g and r1 <= r0
+        r0 = r1
 
 
 def test_adaptive_basis_grows_for_a_cat():

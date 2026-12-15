@@ -65,8 +65,9 @@ class Result:
 
     times; expect: list (or dict, as e_ops) of arrays over times; states: State at every time (lazy); stats: wall and compile
     time [s], steps, status (0 done, 1 integrator failure or stall, -1 timeout); residual, norm: McLachlan residual r(t) and ||W(t)||
-    (the units of Tr rho^2); error: int_0^t r / ||W(t)||, a reference-free convergence indicator; branches: per sector the Ansatz and
-    the parameter trajectory (params, shape (len(times), ansatz.size)); log: the adaptive basis log."""
+    (the units of Tr rho^2); error: int_0^t r / ||W(t)||, plus the jumps ||W' - W|| / ||W|| of adaptive removals, a reference-free
+    convergence indicator; branches: per sector the Ansatz and the parameter trajectory (params, shape (len(times), ansatz.size));
+    log: the adaptive basis log, one row (t, N_G, r, ||L W||, ||W||, added, removed, jump) per basis update."""
 
     def __init__(self, times, branches, expect=None, stats=None, residual=None, norm=None, log=None):
         self.times, self.branches = np.asarray(times), branches
@@ -85,7 +86,10 @@ class Result:
         if self.residual is None:
             return None
         r, t = self.residual, self.times
-        return np.concatenate([[0.0], np.cumsum(0.5 * (r[1:] + r[:-1]) * np.diff(t))]) / self.norm
+        err = np.concatenate([[0.0], np.cumsum(0.5 * (r[1:] + r[:-1]) * np.diff(t))]) / self.norm
+        if self.log is not None and self.log.shape[1] > 7:  # adaptive runs: add the jumps of the removals made up to each time
+            err = err + np.array([self.log[self.log[:, 0] <= s, 7].sum() for s in t])
+        return err
 
     def state(self, k):
         parts = []
@@ -207,8 +211,9 @@ def vamos(H, psi0, tlist, c_ops=None, e_ops=None, n_gaussians=16, adaptive=False
     c_ops        collapse operators: Operators, [L, f] for f(t) L, or lists of terms [L0, [L1, f1], ...] for L0 + f1(t) L1
     e_ops        list or dict of Operators (exact Gaussian moments) and callables f(t, State) (e.g. vamos.observables.parity())
     n_gaussians  number of Gaussians; with adaptive, the number to start from
-    adaptive     False: fixed n_gaussians. True: Gaussians are added where the McLachlan residual exceeds the tolerance and removed
-                 where the others absorb them (the settings of the article). A dict changes some of vamos.adaptive.DEFAULTS.
+    adaptive     False: fixed n_gaussians. True: Gaussians are added while the McLachlan residual exceeds a tolerance and removed one
+                 at a time while it is small and the others absorb them (the settings of the article). A dict changes some of
+                 vamos.adaptive.DEFAULTS.
     options      numerical options, see vamos.Options
     Coefficient functions f(t) run inside JIT-compiled code: write them with jax.numpy. Returns a Result."""
     unknown = set(options) - {f.name for f in fields(Options)}
